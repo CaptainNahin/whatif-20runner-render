@@ -1,0 +1,193 @@
+name: Render The Unkickable Man (20-Runner Cloud Matrix)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release tag for final MP4, thumbnail, and QA report
+        required: true
+        default: unkickable-man-v1.0
+
+jobs:
+  prepare_bundle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack clean documentary source
+        run: tar -xzf unkickable_src.tar.gz
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Fetch verified Wikimedia portraits once & build Remotion bundle
+        run: |
+          npm install --legacy-peer-deps --no-audit --no-fund
+          node tools/patch-remotion.cjs
+          python3 fetch_wikimedia_assets.py
+          npx remotion bundle src/index.ts --out-dir=bundle
+          ls -lh public/images/ bundle/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remotion-bundle
+          path: bundle
+          retention-days: 2
+
+  build_soundtrack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack clean documentary source
+        run: tar -xzf unkickable_src.tar.gz
+      - name: Synthesize 31 neural TTS segments & master 600.0s -14 LUFS soundtrack
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          fi
+          python3 -m pip install --break-system-packages --no-cache-dir edge-tts numpy || \
+            pip3 install --no-cache-dir edge-tts numpy
+          python3 - <<'PY'
+          import asyncio, json, subprocess
+          from cloud_render_orchestrator import synthesize_tts_in_cloud
+          manifest = json.load(open("src/audio_timing_manifest.json"))
+          asyncio.run(synthesize_tts_in_cloud(manifest, "public/tts"))
+          subprocess.run(["python3", "build_master_soundtrack.py"], check=True)
+          PY
+          ls -lh public/audio/master_mix_14lufs.wav
+      - uses: actions/upload-artifact@v4
+        with:
+          name: master-soundtrack
+          path: public/audio/master_mix_14lufs.wav
+          retention-days: 2
+
+  render_scenes:
+    needs: prepare_bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 16
+      matrix:
+        pair: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    env:
+      REMOTION_GL: swangle
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack clean documentary source
+        run: tar -xzf unkickable_src.tar.gz
+      - uses: actions/download-artifact@v4
+        with:
+          name: remotion-bundle
+          path: bundle
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install Node renderer & locate Chrome executable
+        run: |
+          CHROME_BIN=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || true)
+          if [ -n "$CHROME_BIN" ]; then
+            echo "PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true" >> "$GITHUB_ENV"
+            echo "CHROME_BIN=$CHROME_BIN" >> "$GITHUB_ENV"
+          fi
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends ffmpeg libgbm1 libnss3
+          fi
+          npm install --legacy-peer-deps --no-audit --no-fund
+          node tools/patch-remotion.cjs
+          if [ -z "$CHROME_BIN" ]; then
+            npx remotion browser ensure --chrome-mode=chrome-for-testing
+          fi
+      - name: Render assigned scene pair (2 scenes per runner across 16 parallel cloud runners)
+        run: |
+          mkdir -p out_pair
+          P=${{ matrix.pair }}
+          S_A=$((P * 2))
+          S_B=$((P * 2 + 1))
+          BROWSER_ARGS=()
+          if [ -n "${CHROME_BIN:-}" ]; then
+            BROWSER_ARGS=(--browser-executable="$CHROME_BIN")
+          fi
+          if [ "$P" = "0" ]; then
+            npx remotion still bundle DocumentaryThumbnail out_pair/thumbnail.png \
+              "${BROWSER_ARGS[@]}" --gl=swangle --timeout=180000
+            ls -lh out_pair/thumbnail.png
+          fi
+          for IDX in $S_A $S_B; do
+            SNUM=$(printf "%02d" $((IDX + 1)))
+            npx remotion render bundle DocumentaryScene "out_pair/scene_${SNUM}.mp4" \
+              --props="{\"sceneIndex\":${IDX}}" \
+              "${BROWSER_ARGS[@]}" --gl=swangle --concurrency=2 \
+              --image-format=jpeg --jpeg-quality=92 --muted --codec=h264 --pixel-format=yuv420p --crf=18 --timeout=180000
+            ffprobe -v error -select_streams v:0 -show_entries stream=width,height,r_frame_rate -show_entries format=duration -of default=nw=1 "out_pair/scene_${SNUM}.mp4"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scene-pair-${{ matrix.pair }}
+          path: out_pair/*
+          retention-days: 2
+
+  audio_and_master:
+    needs: [render_scenes, build_soundtrack]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack clean documentary source
+        run: tar -xzf unkickable_src.tar.gz
+      - uses: actions/download-artifact@v4
+        with:
+          path: all_scenes
+          pattern: scene-pair-*
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: master-soundtrack
+          path: public/audio
+      - name: Stitch 32 scenes, mux 600.000s -14 LUFS soundtrack & run Video-QA
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          fi
+          python3 - <<'PY'
+          import os, shutil, subprocess, time
+          from cloud_render_orchestrator import run_qa_and_reports
+          t0 = time.time()
+          os.makedirs("cloud_out", exist_ok=True)
+          with open("concat_list.txt", "w") as cf:
+              for i in range(1, 33):
+                  p = f"all_scenes/scene_{i:02d}.mp4"
+                  assert os.path.exists(p) and os.path.getsize(p) > 10000, f"Missing {p}"
+                  cf.write(f"file '{os.path.abspath(p)}'\n")
+          subprocess.run([
+              "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "concat_list.txt",
+              "-i", "public/audio/master_mix_14lufs.wav",
+              "-map", "0:v:0", "-map", "1:a:0",
+              "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-r", "24",
+              "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+              "-t", "600.000", "-movflags", "+faststart",
+              "cloud_out/the_unkickable_man_final.mp4"
+          ], check=True)
+          if os.path.exists("all_scenes/thumbnail.png"):
+              shutil.copy2("all_scenes/thumbnail.png", "cloud_out/thumbnail.png")
+          run_qa_and_reports("cloud_out/the_unkickable_man_final.mp4", "cloud_out/thumbnail.png", time.time() - t0)
+          PY
+          ls -lh cloud_out/
+          gh release delete "${{ inputs.release_tag }}" --yes 2>/dev/null || true
+          gh release create "${{ inputs.release_tag }}" \
+            cloud_out/the_unkickable_man_final.mp4 \
+            cloud_out/thumbnail.png \
+            cloud_out/qa_contact_sheet.jpg \
+            cloud_out/render_report.md \
+            cloud_out/render_report.json \
+            --title "THE UNKICKABLE MAN — 10-Min 3D Documentary" \
+            --notes "Rendered across 16 parallel Linux cloud runners (1920x1080 @ 24fps CFR, -14 LUFS)."
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unkickable-man-deliverables
+          path: cloud_out/*
+          retention-days: 3
