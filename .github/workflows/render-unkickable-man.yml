@@ -4,31 +4,51 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Release tag for final MP4, thumbnail, and QA report
+        description: Release tag for previews, final MP4, thumbnail, and QC contact sheets
         required: true
-        default: unkickable-man-v1.0
+        default: unkickable-man-v2.0
+      mode:
+        description: "'preview' (fast 3-runner S01-S06 30s & 90s QC previews) or 'full' (all 28 scenes across 14 parallel runners)"
+        required: true
+        default: full
 
 jobs:
+  plan_matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      pairs: ${{ steps.set_pairs.outputs.pairs }}
+    steps:
+      - id: set_pairs
+        run: |
+          if [ "${{ inputs.mode }}" = "preview" ]; then
+            echo 'pairs=[0, 1, 2]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'pairs=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]' >> "$GITHUB_OUTPUT"
+          fi
+
   prepare_bundle:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - name: Unpack clean documentary source
+      - name: Unpack clean documentary source & opening chair video
         run: tar -xzf unkickable_src.tar.gz
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - name: Fetch verified Wikimedia portraits once & build Remotion bundle
+      - name: Grade opening chair clip, fetch 35 verified Commons assets & bundle Remotion
         run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          fi
           npm install --legacy-peer-deps --no-audit --no-fund
           node tools/patch-remotion.cjs
           python3 fetch_wikimedia_assets.py
           npx remotion bundle src/index.ts --out-dir=bundle
-          ls -lh public/images/ bundle/
+          ls -lh public/images/ public/videos/ bundle/
       - uses: actions/upload-artifact@v4
         with:
-          name: remotion-bundle
+          name: remotion-bundle-v2
           path: bundle
           retention-days: 2
 
@@ -39,7 +59,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Unpack clean documentary source
         run: tar -xzf unkickable_src.tar.gz
-      - name: Synthesize 31 neural TTS segments & master 600.0s -14 LUFS soundtrack
+      - name: Synthesize 28 natural EricNeural segments & master -16 LUFS soundtrack
         run: |
           if ! command -v ffmpeg >/dev/null 2>&1; then
             sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
@@ -53,22 +73,22 @@ jobs:
           asyncio.run(synthesize_tts_in_cloud(manifest, "public/tts"))
           subprocess.run(["python3", "build_master_soundtrack.py"], check=True)
           PY
-          ls -lh public/audio/master_mix_14lufs.wav
+          ls -lh public/audio/master_mix_16lufs.wav
       - uses: actions/upload-artifact@v4
         with:
-          name: master-soundtrack
-          path: public/audio/master_mix_14lufs.wav
+          name: master-soundtrack-v2
+          path: public/audio/master_mix_16lufs.wav
           retention-days: 2
 
   render_scenes:
-    needs: prepare_bundle
+    needs: [plan_matrix, prepare_bundle]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       max-parallel: 16
       matrix:
-        pair: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        pair: ${{ fromJson(needs.plan_matrix.outputs.pairs) }}
     env:
       REMOTION_GL: swangle
     steps:
@@ -77,28 +97,28 @@ jobs:
         run: tar -xzf unkickable_src.tar.gz
       - uses: actions/download-artifact@v4
         with:
-          name: remotion-bundle
+          name: remotion-bundle-v2
           path: bundle
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - name: Install Node renderer & locate Chrome executable
+      - name: Install Node renderer & configure headless Chrome
         run: |
+          if [ -f bundle/bundle/index.html ]; then mv bundle/bundle/* bundle/ && rmdir bundle/bundle; fi
           CHROME_BIN=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || true)
           if [ -n "$CHROME_BIN" ]; then
             echo "PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true" >> "$GITHUB_ENV"
             echo "CHROME_BIN=$CHROME_BIN" >> "$GITHUB_ENV"
           fi
           if ! command -v ffmpeg >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends ffmpeg libgbm1 libnss3
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg libgbm1 libnss3
           fi
           npm install --legacy-peer-deps --no-audit --no-fund
           node tools/patch-remotion.cjs
           if [ -z "$CHROME_BIN" ]; then
             npx remotion browser ensure --chrome-mode=chrome-for-testing
           fi
-      - name: Render assigned scene pair (2 scenes per runner across 16 parallel cloud runners)
+      - name: Render assigned scene pair at 1920x1080 @ 24fps
         run: |
           mkdir -p out_pair
           P=${{ matrix.pair }}
@@ -118,12 +138,12 @@ jobs:
             npx remotion render bundle DocumentaryScene "out_pair/scene_${SNUM}.mp4" \
               --props="{\"sceneIndex\":${IDX}}" \
               "${BROWSER_ARGS[@]}" --gl=swangle --concurrency=2 \
-              --image-format=jpeg --jpeg-quality=92 --muted --codec=h264 --pixel-format=yuv420p --crf=18 --timeout=180000
+              --image-format=jpeg --jpeg-quality=93 --muted --codec=h264 --pixel-format=yuv420p --crf=18 --timeout=240000
             ffprobe -v error -select_streams v:0 -show_entries stream=width,height,r_frame_rate -show_entries format=duration -of default=nw=1 "out_pair/scene_${SNUM}.mp4"
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: scene-pair-${{ matrix.pair }}
+          name: v2-scene-pair-${{ matrix.pair }}
           path: out_pair/*
           retention-days: 2
 
@@ -140,54 +160,70 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: all_scenes
-          pattern: scene-pair-*
+          pattern: v2-scene-pair-*
           merge-multiple: true
       - uses: actions/download-artifact@v4
         with:
-          name: master-soundtrack
+          name: master-soundtrack-v2
           path: public/audio
-      - name: Stitch 32 scenes, mux 600.000s -14 LUFS soundtrack & run Video-QA
+      - name: Assemble 30s & 90s Previews, Full 1080p24 Master, Contact Sheets & Automated QC
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RENDER_MODE: ${{ inputs.mode }}
         run: |
           if ! command -v ffmpeg >/dev/null 2>&1; then
             sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
           fi
           python3 - <<'PY'
-          import os, shutil, subprocess, time
+          import json, os, shutil, subprocess, time
           from cloud_render_orchestrator import run_qa_and_reports
+
           t0 = time.time()
+          mode = os.environ.get("RENDER_MODE", "full")
+          manifest = json.load(open("src/audio_timing_manifest.json"))
           os.makedirs("cloud_out", exist_ok=True)
-          with open("concat_list.txt", "w") as cf:
-              for i in range(1, 33):
-                  p = f"all_scenes/scene_{i:02d}.mp4"
-                  assert os.path.exists(p) and os.path.getsize(p) > 10000, f"Missing {p}"
-                  cf.write(f"file '{os.path.abspath(p)}'\n")
-          subprocess.run([
-              "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "concat_list.txt",
-              "-i", "public/audio/master_mix_14lufs.wav",
-              "-map", "0:v:0", "-map", "1:a:0",
-              "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-r", "24",
-              "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-              "-t", "600.000", "-movflags", "+faststart",
-              "cloud_out/the_unkickable_man_final.mp4"
-          ], check=True)
+          master_wav = "public/audio/master_mix_16lufs.wav"
+
           if os.path.exists("all_scenes/thumbnail.png"):
               shutil.copy2("all_scenes/thumbnail.png", "cloud_out/thumbnail.png")
-          run_qa_and_reports("cloud_out/the_unkickable_man_final.mp4", "cloud_out/thumbnail.png", time.time() - t0)
+
+          def stitch_range(max_scene_num: int, out_mp4: str, max_dur_sec: float):
+              lst = f"concat_{max_scene_num}.txt"
+              with open(lst, "w") as cf:
+                  for i in range(1, max_scene_num + 1):
+                      p = f"all_scenes/scene_{i:02d}.mp4"
+                      assert os.path.exists(p) and os.path.getsize(p) > 8000, f"Missing {p}"
+                      cf.write(f"file '{os.path.abspath(p)}'\n")
+              subprocess.run([
+                  "ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", lst,
+                  "-i", master_wav,
+                  "-map", "0:v:0", "-map", "1:a:0",
+                  "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-r", "24",
+                  "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                  "-t", f"{max_dur_sec:.3f}", "-movflags", "+faststart",
+                  out_mp4,
+              ], check=True)
+
+          hook_dur = manifest["segments"][2]["scene_end"]
+          open_dur = manifest["segments"][5]["scene_end"]
+          total_dur = manifest["total_duration_seconds"]
+
+          stitch_range(3, "cloud_out/hook_preview_30s.mp4", hook_dur)
+          stitch_range(6, "cloud_out/opening_preview_90s.mp4", open_dur)
+
+          if mode == "preview":
+              run_qa_and_reports("cloud_out/opening_preview_90s.mp4", "cloud_out/thumbnail.png", time.time() - t0, is_preview_only=True)
+          else:
+              stitch_range(28, "cloud_out/the_unkickable_man_final.mp4", total_dur)
+              run_qa_and_reports("cloud_out/the_unkickable_man_final.mp4", "cloud_out/thumbnail.png", time.time() - t0, is_preview_only=False)
           PY
           ls -lh cloud_out/
           gh release delete "${{ inputs.release_tag }}" --yes 2>/dev/null || true
-          gh release create "${{ inputs.release_tag }}" \
-            cloud_out/the_unkickable_man_final.mp4 \
-            cloud_out/thumbnail.png \
-            cloud_out/qa_contact_sheet.jpg \
-            cloud_out/render_report.md \
-            cloud_out/render_report.json \
-            --title "THE UNKICKABLE MAN — 10-Min 3D Documentary" \
-            --notes "Rendered across 16 parallel Linux cloud runners (1920x1080 @ 24fps CFR, -14 LUFS)."
+          gh release create "${{ inputs.release_tag }}" cloud_out/* \
+            --title "THE UNKICKABLE MAN v2.0 (${{ inputs.mode }})" \
+            --notes "1920x1080 @ 24fps CFR, en-US-EricNeural natural narration, -16 LUFS."
       - uses: actions/upload-artifact@v4
         with:
-          name: unkickable-man-deliverables
+          name: unkickable-man-v2-${{ inputs.mode }}
           path: cloud_out/*
           retention-days: 3
