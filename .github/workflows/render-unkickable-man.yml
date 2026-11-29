@@ -32,7 +32,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Unpack clean documentary source & opening chair video
-        run: tar -xzf unkickable_src.tar.gz
+        run: |
+          tar -xzf ptb_src.tar.gz
+          cat ptb_nori.part* | tar -xzf -
+          cat ptb_tts.part* | tar -xzf -
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
@@ -58,20 +61,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Unpack clean documentary source
-        run: tar -xzf unkickable_src.tar.gz
-      - name: Fetch 28 Fish Audio s2.1-pro Adrian segments & master -16 LUFS soundtrack
+        run: |
+          tar -xzf ptb_src.tar.gz
+          cat ptb_nori.part* | tar -xzf -
+          cat ptb_tts.part* | tar -xzf -
+      - name: Master -16 LUFS soundtrack from bundled lossless Nori FLAC voiceover
         run: |
           if ! command -v ffmpeg >/dev/null 2>&1; then
             sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
           fi
           python3 -c "import numpy" 2>/dev/null || python3 -m pip install --break-system-packages --no-cache-dir numpy || pip3 install --no-cache-dir numpy
-          python3 - <<'PY'
-          import asyncio, json, subprocess
-          from cloud_render_orchestrator import synthesize_tts_in_cloud
-          manifest = json.load(open("src/audio_timing_manifest.json"))
-          asyncio.run(synthesize_tts_in_cloud(manifest, "public/tts"))
-          subprocess.run(["python3", "build_master_soundtrack.py"], check=True)
-          PY
+          ls -lh public/tts/
+          python3 build_master_soundtrack.py
           ls -lh public/audio/master_mix_16lufs.wav
       - uses: actions/upload-artifact@v4
         with:
@@ -93,7 +94,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Unpack clean documentary source
-        run: tar -xzf unkickable_src.tar.gz
+        run: |
+          tar -xzf ptb_src.tar.gz
+          cat ptb_nori.part* | tar -xzf -
+          cat ptb_tts.part* | tar -xzf -
       - uses: actions/download-artifact@v4
         with:
           name: remotion-bundle-v2
@@ -155,7 +159,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Unpack clean documentary source
-        run: tar -xzf unkickable_src.tar.gz
+        run: |
+          tar -xzf ptb_src.tar.gz
+          cat ptb_nori.part* | tar -xzf -
+          cat ptb_tts.part* | tar -xzf -
       - uses: actions/download-artifact@v4
         with:
           path: all_scenes
