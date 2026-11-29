@@ -59,13 +59,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Unpack clean documentary source
         run: tar -xzf unkickable_src.tar.gz
-      - name: Synthesize 28 natural EricNeural segments & master -16 LUFS soundtrack
+      - name: Fetch 28 Fish Audio s2.1-pro Adrian segments & master -16 LUFS soundtrack
         run: |
           if ! command -v ffmpeg >/dev/null 2>&1; then
             sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
           fi
-          python3 -m pip install --break-system-packages --no-cache-dir edge-tts numpy || \
-            pip3 install --no-cache-dir edge-tts numpy
+          python3 -c "import numpy" 2>/dev/null || python3 -m pip install --break-system-packages --no-cache-dir numpy || pip3 install --no-cache-dir numpy
           python3 - <<'PY'
           import asyncio, json, subprocess
           from cloud_render_orchestrator import synthesize_tts_in_cloud
